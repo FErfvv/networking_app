@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { makeMatcher, phoneKey, toCandidate } from "@/lib/import/candidates";
+import {
+  diffContact,
+  makeMatcher,
+  phoneKey,
+  resolveMerge,
+  toCandidate,
+  type ExistingContact,
+} from "@/lib/import/candidates";
 import { parseVCards, readVCardFile, stripBinaryProperties, type RawContact } from "@/lib/import/vcard";
-import { importContacts } from "@/lib/services/contacts";
+import { importContacts, mergeImportedContact } from "@/lib/services/contacts";
 import { createFakeSupabase, USER_A, uuid } from "./helpers/fake-supabase";
 
 const raw = (over: Partial<RawContact>): RawContact => ({
@@ -113,26 +120,159 @@ describe("toCandidate", () => {
   });
 });
 
+const saved = (over: Partial<ExistingContact>): ExistingContact => ({
+  id: uuid(100),
+  name: "Ada Lovelace",
+  company: null,
+  jobTitle: null,
+  email: null,
+  phone: null,
+  otherContact: null,
+  linkedinUrl: null,
+  generalNotes: null,
+  ...over,
+});
+
 describe("makeMatcher", () => {
-  const match = makeMatcher({
-    emails: ["ada@example.com"],
-    phones: ["+1 (555) 010-2000"],
-    names: ["Grace Hopper"],
+  const ada = saved({ id: uuid(100), email: "ada@example.com", phone: "+1 (555) 010-2000", company: "AE" });
+  const grace = saved({ id: uuid(101), name: "Grace Hopper", otherContact: "grace@navy.mil · 555 010 9999" });
+  const twins = [saved({ id: uuid(102), name: "Sam Lee" }), saved({ id: uuid(103), name: "Sam Lee" })];
+  const match = makeMatcher([ada, grace, ...twins]);
+
+  it("matches by email or phone (format-insensitive) and spots nothing new", () => {
+    expect(match(toCandidate(raw({ name: "Ada Lovelace", emails: ["ADA@example.com"] })))).toEqual({
+      status: "unchanged",
+      contactId: uuid(100),
+    });
+    expect(match(toCandidate(raw({ name: "Ada Lovelace", phones: ["555.010.2000"] }))).status).toBe(
+      "unchanged",
+    );
   });
 
-  it("flags existing contacts by email or phone (format-insensitive)", () => {
-    expect(match(toCandidate(raw({ emails: ["ADA@example.com"] })))).toBe("existing");
-    expect(match(toCandidate(raw({ phones: ["555.010.2000"] })))).toBe("existing");
+  it("flags a matched contact with new or different info as changed", () => {
+    const m = match(toCandidate(raw({ name: "Ada L.", phones: ["555 010 2000"], company: "Babbage & Co" })));
+    expect(m).toEqual({ status: "changed", contactId: uuid(100) });
   });
 
-  it("flags a same-name match separately and everything else as new", () => {
-    expect(match(toCandidate(raw({ name: "  grace   hopper " })))).toBe("same-name");
-    expect(match(toCandidate(raw({ name: "Alan Turing" })))).toBe("new");
+  it("matches an email/phone saved under other contact info", () => {
+    const m = match(toCandidate(raw({ name: "Amazing Grace", emails: ["grace@navy.mil"] })));
+    expect(m).toEqual({ status: "changed", contactId: uuid(101) });
+  });
+
+  it("treats a name-only match as possible, and ambiguous names as new", () => {
+    expect(match(toCandidate(raw({ name: "  grace   hopper ", emails: ["g@x.com"] })))).toEqual({
+      status: "possible",
+      contactId: uuid(101),
+    });
+    expect(match(toCandidate(raw({ name: "Grace Hopper" }))).status).toBe("unchanged");
+    expect(match(toCandidate(raw({ name: "Sam Lee", emails: ["s@x.com"] }))).status).toBe("new");
+    expect(match(toCandidate(raw({ name: "Alan Turing" }))).status).toBe("new");
   });
 
   it("phoneKey ignores formatting and country code", () => {
     expect(phoneKey("+1 (555) 010-2000")).toBe(phoneKey("555-010-2000"));
     expect(phoneKey("123")).toBeNull();
+  });
+});
+
+describe("diffContact / resolveMerge", () => {
+  const current = saved({
+    email: "ada@example.com",
+    phone: "555 010 2000",
+    company: "AE",
+    otherContact: "ada@old.com",
+    generalNotes: "Met at the fair. Follow up re: engines.",
+  });
+
+  it("ignores blanks, formatting differences, and notes already contained in the app's notes", () => {
+    const incoming = toCandidate(
+      raw({ name: "ada  lovelace", phones: ["+1 (555) 010-2000"], note: "Met at the fair." }),
+    );
+    expect(diffContact(current, incoming)).toEqual([]);
+  });
+
+  it("lists changed and added fields, offering 'both' only where it makes sense", () => {
+    const incoming = toCandidate(
+      raw({ name: "Ada Lovelace", emails: ["ada@new.com"], company: "Babbage & Co", jobTitle: "Engineer", note: "New note" }),
+    );
+    expect(diffContact(current, incoming).map((d) => [d.field, d.canCombine])).toEqual([
+      ["company", false],
+      ["jobTitle", false],
+      ["email", true],
+      ["generalNotes", true],
+    ]);
+  });
+
+  it("applies per-field choices without losing replaced emails/phones", () => {
+    const incoming = toCandidate(
+      raw({ name: "Ada Lovelace",
+        emails: ["ada@new.com"],
+        phones: ["555 010 3000"],
+        company: "Babbage & Co",
+        jobTitle: "Engineer",
+        note: "New note",
+      }),
+    );
+    const diffs = diffContact(current, incoming);
+    const patch = resolveMerge(current, diffs, {
+      company: "current",
+      jobTitle: "incoming",
+      email: "incoming",
+      phone: "both",
+      generalNotes: "both",
+    });
+    expect(patch).toEqual({
+      jobTitle: "Engineer",
+      email: "ada@new.com",
+      generalNotes: "Met at the fair. Follow up re: engines.\n\nNew note",
+      otherContact: "ada@old.com · 555 010 3000 · ada@example.com",
+    });
+  });
+
+  it("keeping everything from the app changes nothing", () => {
+    const incoming = toCandidate(raw({ name: "Ada Lovelace", emails: ["ada@new.com"], company: "X" }));
+    const diffs = diffContact(current, incoming);
+    expect(resolveMerge(current, diffs, { email: "current", company: "current" })).toEqual({});
+  });
+});
+
+describe("mergeImportedContact", () => {
+  const ctx = (fake: ReturnType<typeof createFakeSupabase>) => ({ supabase: fake.client, userId: USER_A });
+
+  it("updates only the fields sent, scoped to the user", async () => {
+    const fake = createFakeSupabase({ from: { contacts: { data: { id: uuid(1) } } } });
+    const r = await mergeImportedContact(ctx(fake), uuid(1), {
+      email: "ADA@new.com",
+      otherContact: null,
+    });
+    expect(r).toEqual({ ok: true, data: { contactId: uuid(1) } });
+    const ops = fake.calls[0].ops;
+    expect(ops.find((o) => o.op === "update")?.args[0]).toEqual({
+      email: "ada@new.com",
+      other_contact: null,
+    });
+    expect(ops.filter((o) => o.op === "eq").map((o) => o.args)).toEqual([
+      ["id", uuid(1)],
+      ["user_id", USER_A],
+    ]);
+  });
+
+  it("rejects empty, invalid, or unknown fields without touching the database", async () => {
+    const fake = createFakeSupabase({});
+    expect((await mergeImportedContact(ctx(fake), uuid(1), {})).ok).toBe(false);
+    expect((await mergeImportedContact(ctx(fake), uuid(1), { email: "nope" })).ok).toBe(false);
+    expect((await mergeImportedContact(ctx(fake), uuid(1), { name: "" })).ok).toBe(false);
+    expect(
+      (await mergeImportedContact(ctx(fake), uuid(1), { user_id: USER_A } as never)).ok,
+    ).toBe(false);
+    expect((await mergeImportedContact(ctx(fake), "x", { company: "A" })).ok).toBe(false);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("reports a contact that no longer exists", async () => {
+    const fake = createFakeSupabase({ from: { contacts: { data: null } } });
+    const r = await mergeImportedContact(ctx(fake), uuid(1), { company: "A" });
+    expect(r).toEqual({ ok: false, error: "Contact not found." });
   });
 });
 

@@ -4,10 +4,12 @@ import { fieldErrorsOf } from "@/lib/validation/fields";
 import {
   contactUpdateSchema,
   importContactsSchema,
+  importMergeSchema,
   quickAddSchema,
   toContactColumns,
   type ContactUpdateInput,
   type ImportContactInput,
+  type ImportMergeInput,
   type QuickAddInput,
 } from "@/lib/validation/contact";
 import type { ServiceCtx } from "./types";
@@ -265,4 +267,47 @@ export async function importContacts(
     .select("id");
   if (error) return fail("Could not import contacts. Please try again.");
   return ok({ inserted: data?.length ?? 0 });
+}
+
+/**
+ * Apply what the user chose to keep when re-importing someone already saved.
+ * Only the fields sent are written; everything else on the contact (notes
+ * history, categories, follow-ups…) is left alone.
+ */
+export async function mergeImportedContact(
+  ctx: ServiceCtx,
+  contactId: string,
+  input: ImportMergeInput,
+): Promise<ActionResult<{ contactId: string }>> {
+  if (!z.uuid().safeParse(contactId).success) return fail("Invalid contact id");
+  const parsed = importMergeSchema.safeParse(input);
+  if (!parsed.success) {
+    const fieldErrors = fieldErrorsOf(parsed.error);
+    return fail(Object.values(fieldErrors)[0] ?? "Invalid input", fieldErrors);
+  }
+
+  const d = parsed.data;
+  const sent = (k: keyof typeof d) => Object.hasOwn(input, k) && d[k] !== undefined;
+  const update = {
+    ...(sent("name") && { name: d.name! }),
+    ...(sent("company") && { company: d.company }),
+    ...(sent("jobTitle") && { job_title: d.jobTitle }),
+    ...(sent("email") && { email: d.email }),
+    ...(sent("phone") && { phone: d.phone }),
+    ...(sent("otherContact") && { other_contact: d.otherContact }),
+    ...(sent("linkedinUrl") && { linkedin_url: d.linkedinUrl }),
+    ...(sent("generalNotes") && { general_notes: d.generalNotes }),
+  };
+  if (Object.keys(update).length === 0) return fail("Nothing to update.");
+
+  const { data, error } = await ctx.supabase
+    .from("contacts")
+    .update(update)
+    .eq("id", contactId)
+    .eq("user_id", ctx.userId)
+    .select("id")
+    .maybeSingle();
+  if (error) return fail("Could not update contact.");
+  if (!data) return fail("Contact not found.");
+  return ok({ contactId });
 }

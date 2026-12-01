@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { BookUser, Check, FileUp, Loader2, Search, UserPlus } from "lucide-react";
+import { BookUser, Check, ChevronRight, FileUp, Loader2, Search, UserPlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -13,12 +13,14 @@ import {
   makeMatcher,
   phoneKey,
   toCandidate,
-  type ExistingKeys,
+  type ExistingContact,
   type ImportCandidate,
   type MatchStatus,
+  type MergePatch,
 } from "@/lib/import/candidates";
 import { parseVCards, readVCardFile, type RawContact } from "@/lib/import/vcard";
 import { IMPORT_BATCH_SIZE } from "@/lib/validation/contact";
+import { ImportMergeSheet, type MergeOutcome } from "./import-merge-sheet";
 
 // Contact Picker API (https://developer.mozilla.org/docs/Web/API/Contact_Picker_API).
 // Not in TypeScript's DOM lib yet.
@@ -35,7 +37,14 @@ const hasContactPicker = () => "contacts" in navigator && "ContactsManager" in w
 // Photos are stripped while the file streams in, so only the text stays in memory.
 const MAX_FILE_BYTES = 1024 * 1024 * 1024;
 
-type Row = ImportCandidate & { status: MatchStatus | "imported" };
+type Row = ImportCandidate & {
+  status: MatchStatus | "imported" | "merged" | "skipped";
+  /** The saved person this row matched, if any. */
+  contactId: string | null;
+};
+type View = "all" | "new" | "review";
+
+const needsReview = (r: Row) => r.status === "changed" || r.status === "possible";
 
 const toPayload = (r: Row): ImportCandidate => ({
   id: r.id,
@@ -49,10 +58,18 @@ const toPayload = (r: Row): ImportCandidate => ({
   generalNotes: r.generalNotes,
 });
 
-export function ImportContacts({ existing }: { existing: ExistingKeys }) {
+export function ImportContacts({ existing }: { existing: ExistingContact[] }) {
   const router = useRouter();
   const fileRef = useRef<HTMLInputElement>(null);
   const matcher = useMemo(() => makeMatcher(existing), [existing]);
+  // Merges saved in this session, layered on the server's copy until it refreshes.
+  const [patches, setPatches] = useState<Record<string, MergePatch>>({});
+  const savedById = useMemo(
+    () => new Map(existing.map((c) => [c.id, { ...c, ...patches[c.id] }])),
+    [existing, patches],
+  );
+  const [reviewId, setReviewId] = useState<string | null>(null);
+  const [view, setView] = useState<View>("all");
 
   // false on the server, real answer in the browser — no hydration mismatch.
   const pickerSupported = useSyncExternalStore(noopSubscribe, hasContactPicker, () => false);
@@ -70,11 +87,13 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
       const key = [c.name.toLowerCase(), c.email ?? "", phoneKey(c.phone) ?? ""].join("|");
       if (seen.has(key)) continue;
       seen.add(key);
-      next.push({ ...c, status: matcher(c) });
+      const m = matcher(c);
+      next.push({ ...c, status: m.status, contactId: m.contactId });
     }
     next.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
     setRows(next);
     setFilter("");
+    setView(next.some(needsReview) ? "review" : "all");
     setSelected(new Set(selectNew ? next.filter((r) => r.status === "new").map((r) => r.id) : []));
     if (next.length === 0) toast.error("No contacts found.");
   }
@@ -130,13 +149,17 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter((r) =>
-      [r.name, r.company, r.email, r.phone, r.otherContact].some((v) => v?.toLowerCase().includes(q)),
+    return rows.filter(
+      (r) =>
+        (view === "all" || (view === "new" ? r.status === "new" : needsReview(r))) &&
+        (!q ||
+          [r.name, r.company, r.email, r.phone, r.otherContact].some((v) =>
+            v?.toLowerCase().includes(q),
+          )),
     );
-  }, [rows, filter]);
+  }, [rows, filter, view]);
 
-  const selectable = (r: Row) => r.status !== "imported";
+  const selectable = (r: Row) => r.status === "new";
   const toggle = (id: string) =>
     setSelected((s) => {
       const next = new Set(s);
@@ -155,10 +178,35 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
     });
 
   const counts = useMemo(() => {
-    const c = { new: 0, existing: 0, "same-name": 0, imported: 0 };
+    const c = { new: 0, unchanged: 0, changed: 0, possible: 0, imported: 0, merged: 0, skipped: 0 };
     for (const r of rows) c[r.status]++;
-    return c;
+    return { ...c, review: c.changed + c.possible };
   }, [rows]);
+
+  const reviewRow = rows.find((r) => r.id === reviewId) ?? null;
+  const reviewSaved = reviewRow?.contactId ? (savedById.get(reviewRow.contactId) ?? null) : null;
+  const reviewQueue = visible.filter(needsReview);
+
+  function finishReview(outcome: MergeOutcome) {
+    const row = reviewRow;
+    if (!row) return;
+    if (outcome.kind === "merged" && row.contactId) {
+      const id = row.contactId;
+      setPatches((p) => ({ ...p, [id]: { ...p[id], ...outcome.patch } }));
+    }
+    const status: Row["status"] =
+      outcome.kind === "merged" ? "merged" : outcome.kind === "separate" ? "new" : "skipped";
+    setRows((rs) =>
+      rs.map((r) =>
+        r.id === row.id ? { ...r, status, contactId: status === "new" ? null : r.contactId } : r,
+      ),
+    );
+    if (outcome.kind === "separate") setMany([row.id], true);
+    // Straight on to the next one, like working down a list.
+    const i = reviewQueue.findIndex((r) => r.id === row.id);
+    const next = reviewQueue.slice(i + 1).find((r) => r.id !== row.id) ?? null;
+    setReviewId(next?.id ?? null);
+  }
 
   async function runImport() {
     const chosen = rows.filter((r) => selected.has(r.id) && selectable(r));
@@ -237,7 +285,9 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm text-muted-foreground" aria-live="polite">
               {rows.length} found · {counts.new} new
-              {counts.existing ? ` · ${counts.existing} already saved` : ""}
+              {counts.review ? ` · ${counts.review} to review` : ""}
+              {counts.unchanged ? ` · ${counts.unchanged} up to date` : ""}
+              {counts.merged ? ` · ${counts.merged} updated` : ""}
               {counts.imported ? ` · ${counts.imported} imported` : ""}
             </p>
             <div className="flex gap-1">
@@ -265,6 +315,29 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
             </div>
           </div>
 
+          {counts.review > 0 || view !== "all" ? (
+            <div className="flex gap-1.5" role="group" aria-label="Show">
+              {(
+                [
+                  ["review", `To review (${counts.review})`],
+                  ["new", `New (${counts.new})`],
+                  ["all", `All (${rows.length})`],
+                ] as const
+              ).map(([v, label]) => (
+                <Button
+                  key={v}
+                  type="button"
+                  size="sm"
+                  variant={view === v ? "secondary" : "ghost"}
+                  aria-pressed={view === v}
+                  onClick={() => setView(v)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+          ) : null}
+
           {rows.length > 10 ? (
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -281,8 +354,32 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
 
           <ul className="divide-y rounded-xl border">
             {visible.map((r) => {
-              const disabled = !selectable(r);
               const detail = [r.phone, r.email, r.company].filter(Boolean).join(" · ");
+              const text = (
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{r.name}</span>
+                  {detail ? (
+                    <span className="block truncate text-xs text-muted-foreground">{detail}</span>
+                  ) : null}
+                </span>
+              );
+              if (needsReview(r)) {
+                return (
+                  <li key={r.id}>
+                    <button
+                      type="button"
+                      onClick={() => setReviewId(r.id)}
+                      className="flex min-h-14 w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-muted"
+                    >
+                      <span className="size-5 shrink-0" aria-hidden />
+                      {text}
+                      <StatusBadge status={r.status} />
+                      <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                    </button>
+                  </li>
+                );
+              }
+              const disabled = !selectable(r);
               return (
                 <li key={r.id}>
                   <label
@@ -298,12 +395,7 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
                       disabled={disabled}
                       onChange={() => toggle(r.id)}
                     />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium">{r.name}</span>
-                      {detail ? (
-                        <span className="block truncate text-xs text-muted-foreground">{detail}</span>
-                      ) : null}
-                    </span>
+                    {text}
                     <StatusBadge status={r.status} />
                   </label>
                 </li>
@@ -337,7 +429,16 @@ export function ImportContacts({ existing }: { existing: ExistingKeys }) {
         </section>
       ) : null}
 
-      {counts.imported > 0 && !importing ? (
+      <ImportMergeSheet
+        candidate={reviewSaved ? reviewRow : null}
+        saved={reviewSaved}
+        possible={reviewRow?.status === "possible"}
+        remaining={reviewQueue.filter((r) => r.id !== reviewId).length}
+        onClose={() => setReviewId(null)}
+        onDone={finishReview}
+      />
+
+      {(counts.imported > 0 || counts.merged > 0) && !importing ? (
         <p className="text-center text-sm">
           <Link href="/people" className="underline underline-offset-4">
             Go to People
@@ -374,22 +475,26 @@ function SourceButton({
   );
 }
 
+const BADGES: Record<Exclude<Row["status"], "new">, { label: string; tone: string }> = {
+  imported: { label: "Imported", tone: "bg-primary/10 text-primary" },
+  merged: { label: "Updated", tone: "bg-primary/10 text-primary" },
+  unchanged: { label: "Up to date", tone: "bg-muted text-muted-foreground" },
+  skipped: { label: "Skipped", tone: "bg-muted text-muted-foreground" },
+  changed: { label: "Has changes", tone: "bg-sky-500/15 text-sky-700 dark:text-sky-400" },
+  possible: { label: "Same name", tone: "bg-amber-500/15 text-amber-700 dark:text-amber-400" },
+};
+
 function StatusBadge({ status }: { status: Row["status"] }) {
   if (status === "new") return null;
-  const label =
-    status === "imported" ? "Imported" : status === "existing" ? "Already saved" : "Same name";
+  const { label, tone } = BADGES[status];
   return (
     <span
       className={cn(
         "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium",
-        status === "imported"
-          ? "bg-primary/10 text-primary"
-          : status === "existing"
-            ? "bg-muted text-muted-foreground"
-            : "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+        tone,
       )}
     >
-      {status === "imported" ? <Check className="size-3" /> : null}
+      {status === "imported" || status === "merged" ? <Check className="size-3" /> : null}
       {label}
     </span>
   );
@@ -418,6 +523,8 @@ function HowToExport({ pickerSupported }: { pickerSupported: boolean }) {
       </ul>
       <p className="mt-3 text-xs text-muted-foreground">
         Everyone in the file is listed for you to tick; only the people you choose are saved.
+        Importing the same list again later is safe: people you already have are matched by
+        email, phone or name, and any differences are shown for you to review.
         {pickerSupported
           ? ""
           : " On Android Chrome you can also pick straight from your phone's contacts."}

@@ -4,6 +4,7 @@ import * as contacts from "@/lib/services/contacts";
 import type {
   ContactUpdateInput,
   ImportContactInput,
+  ImportMergeInput,
   QuickAddInput,
 } from "@/lib/validation/contact";
 import { withAuth } from "./with-auth";
@@ -28,4 +29,8 @@ export async function deleteContactAction(contactId: string) {
 
 export async function importContactsAction(input: ImportContactInput[]) {
   return withAuth((ctx) => contacts.importContacts(ctx, input));
+}
+
+export async function mergeImportedContactAction(contactId: string, input: ImportMergeInput) {
+  return withAuth((ctx) => contacts.mergeImportedContact(ctx, contactId, input));
 }

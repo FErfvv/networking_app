@@ -9,6 +9,7 @@ import type {
   InteractionRow,
 } from "@/lib/types/database";
 import type { AuthedContext } from "@/lib/auth";
+import type { ExistingContact } from "@/lib/import/candidates";
 
 export const DIRECTORY_LIMIT = 1000;
 
@@ -77,24 +78,35 @@ export async function listContacts(
 }
 
 /** Names, emails and phones of every saved contact, for import duplicate flags. */
-export async function listContactKeys({ supabase }: AuthedContext) {
-  const keys = { emails: [] as string[], phones: [] as string[], names: [] as string[] };
+/** Every saved contact's importable fields, so an import can match and merge. */
+export async function listContactsForImport({
+  supabase,
+}: AuthedContext): Promise<ExistingContact[]> {
+  const out: ExistingContact[] = [];
   const PAGE = 1000;
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await supabase
       .from("contacts")
-      .select("name, email, phone")
+      .select("id, name, company, job_title, email, phone, other_contact, linkedin_url, general_notes")
       .order("id")
       .range(from, from + PAGE - 1);
     if (error) throw new Error(`Failed to load contacts: ${error.message}`);
     for (const c of data ?? []) {
-      keys.names.push(c.name);
-      if (c.email) keys.emails.push(c.email);
-      if (c.phone) keys.phones.push(c.phone);
+      out.push({
+        id: c.id,
+        name: c.name,
+        company: c.company,
+        jobTitle: c.job_title,
+        email: c.email,
+        phone: c.phone,
+        otherContact: c.other_contact,
+        linkedinUrl: c.linkedin_url,
+        generalNotes: c.general_notes,
+      });
     }
     if (!data || data.length < PAGE) break;
   }
-  return keys;
+  return out;
 }
 
 /** Distinct company names for the filter dropdown. */

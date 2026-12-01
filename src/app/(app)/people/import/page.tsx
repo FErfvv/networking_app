@@ -6,7 +6,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { ImportContacts } from "@/components/contacts/import-contacts";
 import { Skeleton } from "@/components/ui/skeleton";
 import { requireUser } from "@/lib/auth";
-import { listContactKeys } from "@/lib/data/contacts";
+import { listContactsForImport } from "@/lib/data/contacts";
 
 export const metadata: Metadata = { title: "Import contacts" };
 
@@ -33,7 +33,7 @@ export default function ImportContactsPage() {
 
 async function ImportLoader() {
   const ctx = await requireUser();
-  const existing = await listContactKeys(ctx);
+  const existing = await listContactsForImport(ctx);
   return <ImportContacts existing={existing} />;
 }
 

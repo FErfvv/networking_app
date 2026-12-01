@@ -120,3 +120,22 @@ export const importContactsSchema = z
   .array(importContactSchema)
   .min(1, "Select at least one contact")
   .max(IMPORT_BATCH_SIZE, `Import at most ${IMPORT_BATCH_SIZE} contacts at a time`);
+
+/**
+ * Fields chosen while merging an imported contact into a saved one. Only the
+ * keys present are updated; at least one is required.
+ */
+export const importMergeSchema = z
+  .object({
+    name: requiredName,
+    company: optionalText(200),
+    jobTitle: optionalText(200),
+    email: optionalEmail,
+    phone: optionalPhone,
+    otherContact: optionalText(500),
+    linkedinUrl: optionalLinkedIn,
+    generalNotes: optionalText(20000),
+  })
+  .partial()
+  .strict();
+export type ImportMergeInput = z.input<typeof importMergeSchema>;
